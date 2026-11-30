@@ -72,4 +72,12 @@ fn test_make_null_move() {
 
         assert!(board.make_null_move().is_err());
     }
+
+    {
+        let mut board = Board::from_fen("7k/8/8/5pP1/7K/8/8/8 w - f6 0 2");
+        assert_eq!(board.en_passant_square(), Some(Square::F6));
+
+        assert_eq!(board.make_null_move(), Ok(()));
+        assert_eq!(board.en_passant_square(), None);
+    }
 }

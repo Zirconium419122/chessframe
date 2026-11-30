@@ -897,8 +897,6 @@ impl Board {
     }
 
     pub fn make_null_move(&mut self) -> Result<(), Error> {
-        self.remove_en_passant();
-
         let king_square = self
             .pieces_color(Piece::King, !self.side_to_move)
             .to_square();
@@ -913,6 +911,7 @@ impl Board {
             return Err(Error::InCheck);
         }
 
+        self.remove_en_passant();
         self.check = 0;
         self.pinned = EMPTY;
 
