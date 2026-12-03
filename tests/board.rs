@@ -232,6 +232,62 @@ fn test_validate_move() {
 }
 
 #[test]
+fn test_gives_check() {
+    let positions = [
+        ("7k/8/8/8/7N/8/8/4K3 w - - 0 1", "h4g6", true),
+        ("8/8/8/4k3/8/4P3/8/4K3 w - - 0 1", "e3e4", false),
+        ("8/8/4k3/8/8/3P4/8/4K3 w - - 0 1", "d3d4", false),
+        ("8/8/8/4k3/8/3P4/8/4K3 w - - 0 1", "d3d4", true),
+        ("4k2r/8/8/8/8/8/8/6K1 b - - 0 1", "h8h1", true),
+        ("4k3/8/8/8/8/8/4B3/4R1K1 w - - 0 1", "e2d3", true),
+        ("4k3/8/8/4p3/8/8/4B3/4R1K1 w - - 0 1", "e2d3", false),
+        ("7k/8/8/4N3/8/8/8/B3K3 w - - 0 1", "e5c4", true),
+        ("4k3/8/8/8/8/8/4P3/4R1K1 w - - 0 1", "e2e3", false),
+        ("5k2/8/8/8/8/8/8/4K2R w K - 0 1", "e1g1", true),
+        ("r3k3/8/8/8/8/8/8/3K4 b q - 0 1", "e8c8", true),
+        ("8/8/8/8/8/8/8/k3K2R w K - 0 1", "e1g1", true),
+        ("k7/8/8/8/8/8/8/4K2R w K - 0 1", "e1g1", false),
+        ("k7/6P1/8/8/8/8/8/4K3 w - - 0 1", "g7g8q", true),
+        ("k7/6P1/8/8/8/8/8/4K3 w - - 0 1", "g7g8b", false),
+        ("8/4k1P1/8/8/8/8/8/4K3 w - - 0 1", "g7g8n", true),
+        ("8/6P1/8/6k1/8/8/8/4K3 w - - 0 1", "g7g8r", true),
+        ("r6k/1P6/8/8/8/8/8/4K3 w - - 0 1", "b7a8r", true),
+        ("8/8/8/R2pP2k/8/8/8/4K3 w - d6 0 1", "e5d6", true),
+        ("8/8/8/3pPk2/8/8/8/4K3 w - d6 0 1", "e5d6", false),
+        ("4k3/8/8/8/r2Pp2K/8/8/8 b - d3 0 1", "e4d3", true),
+    ];
+
+    for (fen, notation, expected) in positions {
+        let board = Board::from_fen(fen);
+        let mv = notation.parse::<ChessMove>().unwrap();
+        let child = board.make_move_new(mv).unwrap();
+
+        assert_eq!(child.in_check(), expected, "{fen} {notation}");
+
+        let mut updated = board;
+        updated.make_move_metadata(mv).unwrap();
+
+        assert_eq!(updated.check, child.check, "{fen} {notation}");
+        assert_eq!(board.gives_check(mv), expected, "{fen} {notation}");
+
+        for mv in board.generate_moves_vec(!EMPTY) {
+            if let Ok(child) = board.make_move_new(mv) {
+                let king = child
+                    .pieces_color(Piece::King, child.side_to_move)
+                    .to_square();
+
+                assert_eq!(
+                    u32::from(child.check),
+                    child.get_attackers(king).count_ones(),
+                    "{fen} {mv}"
+                );
+                assert_eq!(board.gives_check(mv), child.in_check(), "{fen} {mv}");
+            }
+        }
+    }
+}
+
+#[test]
 fn test_make_move() {
     let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
     let board = Board::from_fen(fen);

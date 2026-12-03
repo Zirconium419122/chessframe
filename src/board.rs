@@ -136,32 +136,7 @@ impl Board {
             _ => panic!("Invalid active color in FEN"),
         };
 
-        let king_square = board.pieces_color(Piece::King, board.side_to_move).to_square();
-        let opponent = !board.side_to_move;
-
-        let knight_checks = get_knight_moves(king_square)
-            & board.pieces_color(Piece::Knight, opponent)
-            != EMPTY;
-        let pawn_checks = get_pawn_attacks(king_square, board.side_to_move)
-            & board.pieces_color(Piece::Pawn, opponent)
-            != EMPTY;
-
-        board.check = knight_checks as u8 + pawn_checks as u8;
-
-        for color in COLORS {
-            let king_square = board.pieces_color(Piece::King, !color).to_square();
-            let attackers = board.occupancy(color) & ((get_bishop_moves(king_square, EMPTY) & (board.pieces(Piece::Bishop) | board.pieces(Piece::Queen)))
-                | (get_rook_moves(king_square, EMPTY) & (board.pieces(Piece::Rook) | board.pieces(Piece::Queen))));
-
-            for square in attackers {
-                let between = get_between(square, king_square) & board.combined();
-                if between.count_ones() == 1 {
-                    board.pinned ^= between & board.occupancy(!color);
-                } else if between == EMPTY && color != board.side_to_move {
-                    board.check += 1;
-                }
-            }
-        }
+        board.update_check_state::<true>();
 
         board.castling_rights = CastlingRights::from_fen(parts[2]);
 
@@ -425,7 +400,7 @@ impl Board {
             }
     }
 
-    /// Looks up the check field in the [`Board`] and checks if it's above `0`.
+    /// Return whether the side to move is in check.
     ///
     /// # Example
     /// ```
@@ -438,7 +413,7 @@ impl Board {
     /// ```
     #[inline]
     pub fn in_check(&self) -> bool {
-        self.check > 0
+        self.check != 0
     }
 
     /// Checks if the game is drawn based on the Fifty-move rule. Note does not check for
@@ -757,8 +732,6 @@ impl Board {
         let check_king = self.in_check() || en_passant || self.pinned.is_set(from) || piece == Piece::King;
         let unmake_data = (RESTORE_ON_ERROR && check_king).then(|| self.unmake_data());
 
-        self.check = 0;
-
         self.half_moves += 1;
 
         let from_bitboard = BitBoard::from_square(from);
@@ -785,8 +758,6 @@ impl Board {
             from,
         ));
 
-        let king_square = self.pieces_color(Piece::King, !self.side_to_move).to_square();
-
         let castle = piece == Piece::King && (move_bitboard & get_castle_moves()) == move_bitboard;
 
         const CASTLE_ROOK_START: [File; 8] = [
@@ -810,23 +781,16 @@ impl Board {
             File::F,
         ];
 
-        if let Piece::Knight = piece {
-            self.check = (get_knight_moves(king_square) & to_bitboard != EMPTY) as u8;
-        } else if let Piece::Pawn = piece {
+        if let Piece::Pawn = piece {
             self.half_moves = 0;
 
-            if let Some(Piece::Knight) = mv.promotion() {
-                self.xor(to_bitboard, Piece::Pawn, self.side_to_move);
-                self.xor(to_bitboard, Piece::Knight, self.side_to_move);
-                self.check = (get_knight_moves(king_square) & to_bitboard != EMPTY) as u8;
-            } else if let Some(promotion) = mv.promotion() {
+            if let Some(promotion) = mv.promotion() {
                 self.xor(to_bitboard, Piece::Pawn, self.side_to_move);
                 self.xor(to_bitboard, promotion, self.side_to_move);
             } else if from.rank() == self.side_to_move.to_second_rank()
                 && to.rank() == self.side_to_move.to_fourth_rank()
             {
                 self.set_en_passant(to.wrapping_backward(self.side_to_move));
-                self.check = (get_pawn_attacks(king_square, !self.side_to_move) & to_bitboard != EMPTY) as u8;
             } else if en_passant {
                 let side_to_move = self.side_to_move;
                 self.xor(
@@ -834,9 +798,6 @@ impl Board {
                     Piece::Pawn,
                     !side_to_move,
                 );
-                self.check = (get_pawn_attacks(king_square, !self.side_to_move) & to_bitboard != EMPTY) as u8;
-            } else {
-                self.check = (get_pawn_attacks(king_square, !self.side_to_move) & to_bitboard != EMPTY) as u8;
             }
         } else if castle {
             let index = to.file().to_index();
@@ -867,23 +828,10 @@ impl Board {
             return Err(Error::CannotMovePinned);
         }
 
-        self.pinned = EMPTY;
-
-        for color in COLORS {
-            let attackers = self.occupancy(color) & ((get_bishop_rays(king_square) & (self.pieces(Piece::Bishop) | self.pieces(Piece::Queen)))
-                | (get_rook_rays(king_square) & (self.pieces(Piece::Rook) | self.pieces(Piece::Queen))));
-
-            for square in attackers {
-                let between = get_between(square, king_square) & self.combined();
-                if between.count_ones() == 1 {
-                    self.pinned ^= between & self.occupancy(!color);
-                } else if between == EMPTY && self.side_to_move == color {
-                    self.check += 1;
-                }
-            }
-        }
-
         self.side_to_move = !self.side_to_move;
+
+        self.pinned = EMPTY;
+        self.update_check_state::<false>();
 
         Ok(())
     }
@@ -897,10 +845,6 @@ impl Board {
     }
 
     pub fn make_null_move(&mut self) -> Result<(), Error> {
-        let king_square = self
-            .pieces_color(Piece::King, !self.side_to_move)
-            .to_square();
-
         if self
             .get_attackers(
                 self.pieces_color(Piece::King, self.side_to_move)
@@ -912,29 +856,57 @@ impl Board {
         }
 
         self.remove_en_passant();
-        self.check = 0;
+        self.side_to_move = !self.side_to_move;
         self.pinned = EMPTY;
+        self.update_check_state::<false>();
+
+        Ok(())
+    }
+
+    fn update_check_state<const PIN_BOTH_SIDES: bool>(&mut self) {
+        let occupied = self.combined();
+        let queens = self.pieces(Piece::Queen);
+        let bishops = self.pieces(Piece::Bishop) | queens;
+        let rooks = self.pieces(Piece::Rook) | queens;
+
+        self.check = 0;
 
         for color in COLORS {
-            let attackers = self.occupancy(color)
-                & ((get_bishop_rays(king_square)
-                    & (self.pieces(Piece::Bishop) | self.pieces(Piece::Queen)))
-                    | (get_rook_rays(king_square)
-                        & (self.pieces(Piece::Rook) | self.pieces(Piece::Queen))));
+            let is_side_to_move = color == self.side_to_move;
 
-            for square in attackers {
-                let between = get_between(square, king_square) & self.combined();
+            if !PIN_BOTH_SIDES && !is_side_to_move {
+                continue;
+            }
+
+            let Some(king) = self.pieces_color(Piece::King, color).next() else {
+                continue;
+            };
+
+            let enemy = self.occupancy(!color);
+
+            if is_side_to_move {
+                let pawn_checkers = get_pawn_attacks(king, color) & self.pieces(Piece::Pawn);
+                let knight_checkers = get_knight_moves(king) & self.pieces(Piece::Knight);
+
+                let checkers = enemy & (pawn_checkers | knight_checkers);
+                self.check = checkers.count_ones() as u8;
+            }
+
+            let sliders =
+                enemy & ((get_bishop_rays(king) & bishops) | (get_rook_rays(king) & rooks));
+
+            let mut blockers = EMPTY;
+            for slider in sliders {
+                let between = get_between(king, slider) & occupied;
                 if between.count_ones() == 1 {
-                    self.pinned ^= between & self.occupancy(!color);
-                } else if between == EMPTY && self.side_to_move == color {
+                    blockers |= between;
+                } else if between == EMPTY && is_side_to_move {
                     self.check += 1;
                 }
             }
+
+            self.pinned |= blockers & self.occupancy(color);
         }
-
-        self.side_to_move = !self.side_to_move;
-
-        Ok(())
     }
 
     /// Get [`UnmakeData`] for the current [`Board`].
@@ -1161,8 +1133,7 @@ impl Board {
 
         let unmake_data = self.unmake_data();
 
-        let in_check = self.check > 0;
-        self.check = 0;
+        let in_check = self.in_check();
 
         self.half_moves += 1;
 
@@ -1193,8 +1164,6 @@ impl Board {
             from,
         ));
 
-        let king_square = self.pieces_color(Piece::King, !self.side_to_move).to_square();
-
         let castle = piece == Piece::King && (move_bitboard & get_castle_moves()) == move_bitboard;
 
         const CASTLE_ROOK_START: [File; 8] = [
@@ -1218,23 +1187,16 @@ impl Board {
             File::F,
         ];
 
-        if let Piece::Knight = piece {
-            self.check = (get_knight_moves(king_square) & to_bitboard != EMPTY) as u8;
-        } else if let Piece::Pawn = piece {
+        if let Piece::Pawn = piece {
             self.half_moves = 0;
 
-            if let Some(Piece::Knight) = mv.promotion() {
-                self.xor(BitBoard::from_square(to), Piece::Pawn, self.side_to_move);
-                self.xor(BitBoard::from_square(to), Piece::Knight, self.side_to_move);
-                self.check = (get_knight_moves(king_square) & to_bitboard != EMPTY) as u8;
-            } else if let Some(promotion) = mv.promotion() {
-                self.xor(BitBoard::from_square(to), Piece::Pawn, self.side_to_move);
-                self.xor(BitBoard::from_square(to), promotion, self.side_to_move);
+            if let Some(promotion) = mv.promotion() {
+                self.xor(to_bitboard, Piece::Pawn, self.side_to_move);
+                self.xor(to_bitboard, promotion, self.side_to_move);
             } else if from.rank() == self.side_to_move.to_second_rank()
                 && to.rank() == self.side_to_move.to_fourth_rank()
             {
                 self.set_en_passant(to.wrapping_backward(self.side_to_move));
-                self.check = (get_pawn_attacks(king_square, !self.side_to_move) & to_bitboard != EMPTY) as u8;
             } else if Some(to) == en_passant_square {
                 en_passant = true;
 
@@ -1243,9 +1205,6 @@ impl Board {
                     Piece::Pawn,
                     !self.side_to_move,
                 );
-                self.check = (get_pawn_attacks(king_square, !self.side_to_move) & to_bitboard != EMPTY) as u8;
-            } else {
-                self.check = (get_pawn_attacks(king_square, !self.side_to_move) & to_bitboard != EMPTY) as u8;
             }
         } else if castle {
             let index = to.file().to_index();
@@ -1276,21 +1235,10 @@ impl Board {
             return Err(Error::CannotMovePinned);
         }
 
-        self.pinned &= !self.occupancy(!self.side_to_move);
-
-        let attackers = self.occupancy(self.side_to_move) & ((get_bishop_rays(king_square) & (self.pieces(Piece::Bishop) | self.pieces(Piece::Queen)))
-            | (get_rook_rays(king_square) & (self.pieces(Piece::Rook) | self.pieces(Piece::Queen))));
-
-        for square in attackers {
-            let between = get_between(square, king_square) & self.combined();
-            if between.count_ones() == 1 {
-                self.pinned ^= between & self.occupancy(!self.side_to_move);
-            } else if between == EMPTY {
-                self.check += 1;
-            }
-        }
-
         self.side_to_move = !self.side_to_move;
+
+        self.pinned &= !self.occupancy(self.side_to_move);
+        self.update_check_state::<false>();
 
         Ok(metadata)
     }
@@ -1569,6 +1517,102 @@ impl Board {
         self.generate_bishop_moves() | self.generate_rook_moves() | self.generate_queen_moves()
     }
 
+    /// Test whether a pseudo-legal move gives check without making it.
+    ///
+    /// The caller is responsible for checking the moving side's king safety.
+    #[inline]
+    pub fn gives_check(&self, mv: ChessMove) -> bool {
+        let (from, to) = mv.get_move();
+
+        let Some(piece) = mv.promotion().or(self.get_piece(from)) else {
+            return false;
+        };
+
+        let Some(king) = self.pieces_color(Piece::King, !self.side_to_move).next() else {
+            return false;
+        };
+
+        let mut combined = self.combined();
+
+        if mv.promotion.is_some() {
+            combined.clear_bit(from);
+        }
+
+        let attacks = match piece {
+            Piece::Pawn => get_pawn_attacks(to, self.side_to_move),
+            Piece::Knight => get_knight_moves(to),
+            Piece::Bishop => get_bishop_moves(to, combined),
+            Piece::Rook => get_rook_moves(to, combined),
+            Piece::Queen => get_bishop_moves(to, combined) | get_rook_moves(to, combined),
+            Piece::King => EMPTY,
+        };
+
+        if attacks.is_set(king) {
+            return true;
+        }
+
+        let king_start = Square::make_square(self.side_to_move.to_backrank(), File::E);
+        let is_castling = piece == Piece::King
+            && from == king_start
+            && to.rank() == from.rank()
+            && matches!(to.file(), File::C | File::G);
+
+        if get_tangent(king, from) != EMPTY
+            && (get_tangent(king, from).is_not_set(to) || is_castling)
+        {
+            let slider_type = if get_rook_rays(king).is_set(from) {
+                Piece::Rook
+            } else {
+                Piece::Bishop
+            };
+
+            let queens = self.pieces_color(Piece::Queen, self.side_to_move);
+            let sliders = (self.pieces_color(slider_type, self.side_to_move) | queens)
+                & get_tangent(king, from);
+
+            for slider in sliders {
+                let blockers = get_between(king, slider) & self.combined();
+
+                if blockers == BitBoard::from_square(from) {
+                    return true;
+                }
+            }
+        }
+
+        if is_castling {
+            let rook_destination = if to.file() == File::G {
+                to.wrapping_left()
+            } else {
+                to.wrapping_right()
+            };
+
+            let rook_attacks = get_rook_moves(rook_destination, self.combined());
+            return rook_attacks.is_set(king);
+        }
+
+        if piece != Piece::Pawn || self.en_passant_square() != Some(to) {
+            return false;
+        }
+
+        combined.clear_bit(from);
+        combined.clear_bit(to.wrapping_backward(self.side_to_move));
+        combined.set_bit(to);
+
+        let queens = self.pieces_color(Piece::Queen, self.side_to_move);
+
+        let diagonal_sliders = self.pieces_color(Piece::Bishop, self.side_to_move) | queens;
+        if get_bishop_moves(king, combined) & diagonal_sliders != EMPTY {
+            return true;
+        }
+
+        let orthogonal_sliders = self.pieces_color(Piece::Rook, self.side_to_move) | queens;
+        if get_rook_moves(king, combined) & orthogonal_sliders != EMPTY {
+            return true;
+        }
+
+        false
+    }
+
     /// Return the squares from which the opponent of the side to move attacks the given square.
     ///
     /// # Example
@@ -1807,7 +1851,7 @@ impl Board {
         const BLACK_QUEEN_SIDE: BitBoard = BitBoard(0x0E00000000000000);
         const BLACK_QUEEN_SIDE_ATTACKS: BitBoard = BitBoard(0x0C00000000000000);
 
-        if self.check != 0 {
+        if self.in_check() {
             return EMPTY;
         }
 
